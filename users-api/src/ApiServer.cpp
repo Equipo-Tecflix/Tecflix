@@ -174,11 +174,17 @@ void ApiServer::registerRoutes() {
         if (isKnownRoute(request.path) &&
             !isMethodAllowedForRoute(request.method, request.path)) {
             sendError(response, 405, "method_not_allowed", "HTTP method is not supported");
+            // The pre-routing rejection happens before cpp-httplib reads the
+            // request body, so any unread bytes would be parsed as the next
+            // request on a reused keep-alive connection. Close it instead.
+            response.set_header("Connection", "close");
             return httplib::Server::HandlerResponse::Handled;
         }
         return httplib::Server::HandlerResponse::Unhandled;
     });
     server_->set_post_routing_handler([this](const httplib::Request&, httplib::Response& response) {
+        if (response.get_header_value("Connection") == "close")
+            response.headers.erase("Keep-Alive");
         response.set_header("Access-Control-Allow-Origin", config_.corsOrigin);
     });
     server_->set_logger([this](const httplib::Request& request,

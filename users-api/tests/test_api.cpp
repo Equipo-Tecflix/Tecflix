@@ -143,4 +143,49 @@ TEST(UsersApiTest, ExercisesRegistrationLookupUpdateDeleteAndErrors) {
     EXPECT_NE(scrape->body.find("tecflix_http_requests_total"), std::string::npos);
 }
 
+TEST(UsersApiTest, RejectedMethodWithBodyDoesNotDesynchronizeConnection) {
+    test::TempDirectory directory;
+    NativeFileSystem fileSystem;
+    test::FixedClock clock;
+    test::SequenceIdGenerator ids;
+    PrometheusMetrics metrics;
+    auto repository =
+        test::makeRepository(fileSystem, clock, ids, metrics, directory.path());
+    repository->start();
+    NullReplicator replicator;
+    UserService service(*repository, replicator);
+    Config config;
+    ApiServer server(config, service, *repository, metrics, [] {});
+    const int port = server.bindAnyPort("127.0.0.1");
+    ASSERT_GT(port, 0);
+    ServerThread serving(server);
+    auto client = makeClient(port);
+    client.set_keep_alive(true);
+
+    auto health = client.Get("/health");
+    for (unsigned int attempt = 0; attempt < 50 && !health; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        health = client.Get("/health");
+    }
+    ASSERT_TRUE(health);
+
+    // Rejecting a method before the router reads the body must not leave the
+    // body bytes queued on a keep-alive connection. The 405 closes the
+    // connection, so the next request is served on a fresh socket instead of
+    // being parsed as part of the leftover body. The body is larger than the
+    // server receive buffer so the leftover bytes cannot be discarded with it.
+    const std::string largeBody = R"({"email":")" + std::string(6000, 'a') + R"("})";
+    auto rejected = client.Patch("/health", largeBody, "application/json");
+    ASSERT_TRUE(rejected);
+    EXPECT_EQ(rejected->status, 405);
+    EXPECT_EQ(nlohmann::json::parse(rejected->body).at("error").at("code"),
+              "method_not_allowed");
+    EXPECT_EQ(rejected->get_header_value("Connection"), "close");
+    EXPECT_EQ(rejected->get_header_value("Keep-Alive"), "");
+
+    auto next = client.Get("/health");
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->status, 200);
+}
+
 }  // namespace tecflix::users
