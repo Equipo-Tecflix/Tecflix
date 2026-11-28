@@ -25,3 +25,6 @@ correr_mongo.bat
 # Local backup archives
 /streaming-api-*.zip
 
+
+/build-users/
+/users-data-demo/

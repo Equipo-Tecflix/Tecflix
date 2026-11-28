@@ -11,7 +11,12 @@ interface Video {
 function App() {
   const [usuario, setUsuario] = useState<string | null>(null);
   const [correo, setCorreo] = useState('');
-  const [clave, setClave] = useState('');
+  const [nombre, setNombre] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [archivo, setArchivo] = useState<File | null>(null);
+  const [uploadMsg, setUploadMsg] = useState('');
+  const [uploading, setUploading] = useState(false);
   const [registro, setRegistro] = useState(false);
 
   const [videos, setVideos] = useState<Video[]>([]);
@@ -33,31 +38,52 @@ function App() {
         const lista: Video[] = Object.values(data).map((v: any) =>
           typeof v === 'string' ? JSON.parse(v) : v
         );
-        setVideos(lista);
+        const extra = JSON.parse(localStorage.getItem('tecflix-demo-catalog') || '[]') as Video[];
+        setVideos([...lista, ...extra.filter(v => !lista.some(x => x.ID === v.ID))]);
       })
       .catch((err) => console.error('Error cargando JSON:', err));
   }, []);
 
-  const entrar = (e: React.FormEvent) => {
+  const entrar = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (correo && clave) setUsuario(correo);
+    setError(''); setBusy(true);
+    try {
+      const email = correo.trim().toLowerCase();
+      const url = 'http://127.0.0.1:8082/users';
+      const res = registro
+        ? await fetch(url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ email, nombre: nombre.trim() }) })
+        : await fetch(`${url}?email=${encodeURIComponent(email)}`);
+      if (!res.ok) throw new Error(res.status === 404 ? 'Usuario no registrado. Creá una cuenta.' : res.status === 409 ? 'Correo ya registrado. Ingresá con tu correo.' : `Users API: HTTP ${res.status}`);
+      const user = await res.json();
+      setUsuario(user.email || email);
+    } catch (e) { setError(String(e)); } finally { setBusy(false); }
   };
 
-  const agregar = (e: React.FormEvent) => {
+  const agregar = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!titulo || !autor) return;
-    const nuevo: Video = {
-      ID: Math.floor(100000 + Math.random() * 900000).toString(),
-      Titulo: titulo,
-      Autor: autor,
-      Genero: genero || 'General',
-      Duracion: duracion || '1h 30m',
-    };
-    setVideos([...videos, nuevo]);
-    setTitulo('');
-    setAutor('');
-    setGenero('');
-    setDuracion('');
+    if (!titulo || !autor || !archivo) return;
+    setUploading(true); setUploadMsg('Cargando video...');
+    const nuevo: Video = { ID: crypto.randomUUID(), Titulo: titulo, Autor: autor, Genero: genero || 'General', Duracion: duracion || 'Sin especificar' };
+    const base = `http://127.0.0.1:8080/videos/${nuevo.ID}`;
+    try {
+      const res = await fetch(`${base}/upload`, { method: 'POST', headers: {'Content-Type': archivo.type.startsWith('video/') ? archivo.type : 'video/mp4'}, body: archivo });
+      if (!res.ok) throw new Error(`Carga: HTTP ${res.status}`);
+      for (let i = 0; i < 180; i++) {
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        const status = await fetch(`${base}/status`);
+        if (!status.ok) continue;
+        const data = await status.json();
+        setUploadMsg(`Estado: ${data.status}`);
+        if (data.status === 'failed') throw new Error('FFmpeg no pudo procesar el video');
+        if (data.status === 'ready') {
+          const extra = JSON.parse(localStorage.getItem('tecflix-demo-catalog') || '[]') as Video[];
+          localStorage.setItem('tecflix-demo-catalog', JSON.stringify([...extra, nuevo]));
+          setVideos(old => [...old, nuevo]); setTitulo(''); setAutor(''); setGenero(''); setDuracion(''); setArchivo(null);
+          setUploadMsg('Video listo. Catálogo adicional guardado localmente.'); return;
+        }
+      }
+      throw new Error('Tiempo de espera agotado. Revisá el estado en la API.');
+    } catch (e) { setUploadMsg(String(e)); } finally { setUploading(false); }
   };
 
   const ordenados = [...videos].sort((a, b) => a[orden].localeCompare(b[orden]));
@@ -71,8 +97,10 @@ function App() {
           <h1 style={{ color: '#E50914', textAlign: 'center', margin: '0 0 10px 0' }}>TECFLIX</h1>
           <h3 style={{ textAlign: 'center', color: '#ccc', marginBottom: '20px' }}>{registro ? 'Crear Cuenta' : 'Iniciar Sesión'}</h3>
           <input type="email" placeholder="Correo (@estudiantec.cr)" value={correo} onChange={(e) => setCorreo(e.target.value)} required style={{ width: '100%', padding: '10px', marginBottom: '12px', backgroundColor: '#333', border: 'none', color: 'white', borderRadius: '4px', boxSizing: 'border-box' }} />
-          <input type="password" placeholder="Contraseña" value={clave} onChange={(e) => setClave(e.target.value)} required style={{ width: '100%', padding: '10px', marginBottom: '18px', backgroundColor: '#333', border: 'none', color: 'white', borderRadius: '4px', boxSizing: 'border-box' }} />
-          <button type="submit" style={{ width: '100%', padding: '10px', backgroundColor: '#E50914', color: 'white', border: 'none', borderRadius: '4px', fontWeight: 'bold', cursor: 'pointer' }}>
+          {registro && <input placeholder="Nombre" value={nombre} onChange={e => setNombre(e.target.value)} required style={{width:'100%', padding:10, marginBottom:12, boxSizing:'border-box'}} />}
+          <p style={{fontSize:12,color:'#aaa'}}>Identificación por correo (demo; sin autenticación por contraseña).</p>
+          {error && <p role="alert" style={{color:'#ff7777'}}>{error}</p>}
+          <button disabled={busy} type="submit" style={{ width: '100%', padding: '10px', backgroundColor: '#E50914', color: 'white', border: 'none', borderRadius: '4px', fontWeight: 'bold', cursor: 'pointer' }}>
             {registro ? 'Registrarse' : 'Entrar'}
           </button>
           <p onClick={() => setRegistro(!registro)} style={{ textAlign: 'center', marginTop: '14px', color: '#aaa', cursor: 'pointer', fontSize: '13px' }}>
@@ -99,9 +127,7 @@ function App() {
             <strong style={{ color: '#E50914' }}>▶ {viendo.Titulo} - {viendo.Autor}</strong>
             <button onClick={() => setViendo(null)} style={{ backgroundColor: '#E50914', color: 'white', border: 'none', padding: '4px 10px', borderRadius: '4px', cursor: 'pointer' }}>Cerrar ✕</button>
           </div>
-          <video controls autoPlay style={{ width: '100%', maxHeight: '350px', backgroundColor: '#111' }}>
-            <source src={`http://127.0.0{viendo.ID}`} type="video/mp4" />
-          </video>
+          <iframe key={viendo.ID} title="Reproductor DASH Shaka" src={`/dash-player.html?id=${encodeURIComponent(viendo.ID)}`} allow="autoplay; fullscreen" style={{width:'100%',height:500,border:0}} />
         </div>
       )}
 
@@ -110,9 +136,12 @@ function App() {
         <input placeholder="Autor" value={autor} onChange={(e) => setAutor(e.target.value)} required style={{ padding: '8px', backgroundColor: '#333', border: 'none', color: 'white', borderRadius: '4px', flex: 1 }} />
         <input placeholder="Género" value={genero} onChange={(e) => setGenero(e.target.value)} style={{ padding: '8px', backgroundColor: '#333', border: 'none', color: 'white', borderRadius: '4px', width: '130px' }} />
         <input placeholder="Duración" value={duracion} onChange={(e) => setDuracion(e.target.value)} style={{ padding: '8px', backgroundColor: '#333', border: 'none', color: 'white', borderRadius: '4px', width: '110px' }} />
-        <button type="submit" style={{ padding: '8px 15px', backgroundColor: '#E50914', color: 'white', border: 'none', borderRadius: '4px', fontWeight: 'bold', cursor: 'pointer' }}>+ Agregar</button>
+        <input type="file" accept="video/*" required onChange={e => setArchivo(e.target.files?.[0] || null)} />
+        <button disabled={uploading} type="submit" style={{ padding: '8px 15px', backgroundColor: '#E50914', color: 'white', border: 'none', borderRadius: '4px', fontWeight: 'bold', cursor: 'pointer' }}>+ Agregar</button>
       </form>
 
+      <p style={{color:"#aaa"}}>Catálogo de demostración: JSON y almacenamiento local del navegador; Metadata REST pendiente.</p>
+      {uploadMsg && <p role="status">{uploadMsg}</p>}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
         <h3 style={{ margin: 0 }}>Catálogo ({videos.length})</h3>
         <div>
