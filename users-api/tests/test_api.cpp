@@ -63,6 +63,13 @@ TEST(UsersApiTest, ExercisesRegistrationLookupUpdateDeleteAndErrors) {
     ASSERT_TRUE(health);
     EXPECT_EQ(health->status, 200);
 
+    auto methodNotAllowed = client.Patch("/health");
+    ASSERT_TRUE(methodNotAllowed);
+    EXPECT_EQ(methodNotAllowed->status, 405);
+    const auto methodNotAllowedBody = nlohmann::json::parse(methodNotAllowed->body);
+    EXPECT_EQ(methodNotAllowedBody.at("error").at("code"), "method_not_allowed");
+    EXPECT_TRUE(methodNotAllowedBody.at("error").at("message").is_string());
+
     auto created = client.Post("/users", R"({"email":"Alice@Example.org","nombre":" Alice "})",
                               "application/json");
     ASSERT_TRUE(created);

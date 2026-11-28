@@ -63,6 +63,25 @@ bool isJsonContentType(const httplib::Request& request) {
     return type == "application/json";
 }
 
+bool isKnownRoute(const std::string& path) {
+    static const std::regex userId("^/users/[^/]+$");
+    return path == "/health" || path == "/metrics" || path == "/users" ||
+           std::regex_match(path, userId);
+}
+
+bool isMethodAllowedForRoute(const std::string& method, const std::string& path) {
+    // cpp-httplib dispatches HEAD through the GET handlers and Users API
+    // registers OPTIONS as a wildcard preflight route.
+    if (method == "OPTIONS") return true;
+    if (path == "/health" || path == "/metrics")
+        return method == "GET" || method == "HEAD";
+    if (path == "/users") return method == "GET" || method == "HEAD" || method == "POST";
+    if (path.rfind("/users/", 0) == 0 && isKnownRoute(path))
+        return method == "GET" || method == "HEAD" || method == "PUT" ||
+               method == "DELETE";
+    return true;
+}
+
 bool parseUserBody(const httplib::Request& request, UserInput& input,
                    httplib::Response& response) {
     if (!isJsonContentType(request)) {
@@ -149,8 +168,14 @@ std::string ApiServer::routeLabel(const std::string& method, const std::string& 
 void ApiServer::registerRoutes() {
     server_->set_payload_max_length(8 * 1024);
     server_->set_keep_alive_max_count(1000);
-    server_->set_pre_routing_handler([](const httplib::Request&, httplib::Response&) {
+    server_->set_pre_routing_handler([](const httplib::Request& request,
+                                        httplib::Response& response) {
         requestStarted = SteadyClock::now();
+        if (isKnownRoute(request.path) &&
+            !isMethodAllowedForRoute(request.method, request.path)) {
+            sendError(response, 405, "method_not_allowed", "HTTP method is not supported");
+            return httplib::Server::HandlerResponse::Handled;
+        }
         return httplib::Server::HandlerResponse::Unhandled;
     });
     server_->set_post_routing_handler([this](const httplib::Request&, httplib::Response& response) {
@@ -174,7 +199,7 @@ void ApiServer::registerRoutes() {
         else if (response.status == 404)
             sendError(response, 404, "not_found", "Route or user was not found");
         else if (response.status == 405)
-            sendError(response, 400, "invalid_field", "HTTP method is not supported");
+            sendError(response, 405, "method_not_allowed", "HTTP method is not supported");
     });
     server_->set_exception_handler(
         [this](const httplib::Request&, httplib::Response& response, std::exception_ptr) {
