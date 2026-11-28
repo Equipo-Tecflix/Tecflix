@@ -390,4 +390,120 @@ TEST(UserRepositoryTest, PreventsASecondProcessWriterForTheSameDirectory) {
     EXPECT_THROW(second->start(), std::system_error);
 }
 
+TEST(UserRepositoryTest, StartsAndRecoversAnEmptyDataDirectory) {
+    test::TempDirectory directory;
+    NativeFileSystem fileSystem;
+    test::FixedClock clock;
+    test::SequenceIdGenerator ids;
+    PrometheusMetrics metrics;
+    {
+        auto repository =
+            test::makeRepository(fileSystem, clock, ids, metrics, directory.path());
+        repository->start();
+        EXPECT_TRUE(repository->ready());
+        EXPECT_FALSE(repository->degraded());
+        EXPECT_FALSE(repository->fatal());
+        EXPECT_EQ(repository->findByEmail("nobody@example.org").status,
+                  RepositoryStatus::NotFound);
+    }
+    {
+        // users.dat contains only the 16-byte header and users.idx must still
+        // hold a valid empty root after a second rebuild.
+        auto repository =
+            test::makeRepository(fileSystem, clock, ids, metrics, directory.path());
+        repository->start();
+        EXPECT_TRUE(repository->ready());
+        EXPECT_EQ(repository->create({"first@example.org", "First"}).status,
+                  RepositoryStatus::Ok);
+    }
+}
+
+namespace {
+
+std::vector<std::uint8_t> emptyDataLog() {
+    return {'T', 'F', 'X', 'U', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+}
+
+void appendEncoded(std::vector<std::uint8_t>& log, const DecodedFrame& frame) {
+    const auto bytes = FrameCodec::encode(frame);
+    log.insert(log.end(), bytes.begin(), bytes.end());
+}
+
+DecodedFrame createFrame(std::uint64_t sequence, std::uint8_t tag,
+                         const std::string& email) {
+    DecodedFrame frame;
+    frame.sequence = sequence;
+    frame.operation = UserOperation::Create;
+    frame.id.bytes[0] = tag;
+    User user;
+    user.id = frame.id;
+    user.email = email;
+    user.nombre = "Logical";
+    user.cuotaBytes = 2ull * 1024ull * 1024ull * 1024ull;
+    user.fechaRegistro = 1700000000;
+    user.actualizadoEn = 1700000000;
+    user.version = 1;
+    frame.user = user;
+    return frame;
+}
+
+void expectStartupRejected(const std::vector<std::uint8_t>& log) {
+    test::TempDirectory directory;
+    NativeFileSystem fileSystem;
+    test::FixedClock clock;
+    test::SequenceIdGenerator ids;
+    PrometheusMetrics metrics;
+    test::writeFile(fileSystem, directory.path() / "users.dat", log);
+    auto repository = test::makeRepository(fileSystem, clock, ids, metrics, directory.path());
+    EXPECT_THROW(repository->start(), std::runtime_error);
+    EXPECT_FALSE(repository->ready());
+}
+
+}  // namespace
+
+TEST(UserRepositoryTest, RejectsNonContiguousSequenceInTheCommittedLog) {
+    auto log = emptyDataLog();
+    appendEncoded(log, createFrame(1, 0x11, "first@example.org"));
+    // Sequence 2 is missing: the committed log is not contiguous.
+    appendEncoded(log, createFrame(3, 0x12, "third@example.org"));
+    expectStartupRejected(log);
+}
+
+TEST(UserRepositoryTest, RejectsLogicallyInconsistentCommittedFrames) {
+    {
+        // Creating the same live key twice.
+        auto log = emptyDataLog();
+        appendEncoded(log, createFrame(1, 0x21, "dup@example.org"));
+        appendEncoded(log, createFrame(2, 0x21, "dup@example.org"));
+        expectStartupRejected(log);
+    }
+    {
+        // Two live users sharing one email.
+        auto log = emptyDataLog();
+        appendEncoded(log, createFrame(1, 0x22, "shared@example.org"));
+        appendEncoded(log, createFrame(2, 0x23, "shared@example.org"));
+        expectStartupRejected(log);
+    }
+    {
+        // Updating a key that was never created.
+        auto log = emptyDataLog();
+        auto frame = createFrame(1, 0x24, "ghost@example.org");
+        frame.operation = UserOperation::Update;
+        frame.user->version = 2;
+        appendEncoded(log, frame);
+        expectStartupRejected(log);
+    }
+    {
+        // Deleting a key that was never created.
+        auto log = emptyDataLog();
+        DecodedFrame frame;
+        frame.sequence = 1;
+        frame.operation = UserOperation::Delete;
+        frame.id.bytes[0] = 0x25;
+        frame.deletedAt = 1700000001;
+        appendEncoded(log, frame);
+        expectStartupRejected(log);
+    }
+}
+
 }  // namespace tecflix::users

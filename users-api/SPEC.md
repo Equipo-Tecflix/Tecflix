@@ -2,7 +2,7 @@
 
 > **Estado documental:** registro del alcance de Users API V1 conforme a las decisiones D1–D23 autorizadas explícitamente por el usuario. Esto no declara aprobados como documentos completos `spec/features/001-users-api/spec.md`, `plan.md` o `tasks.md`, ni sustituye el PDF oficial. Este archivo es la sección local prevista para una futura integración; no se modifica el `SPEC.md` raíz.
 >
-> **Estado de implementación:** build Windows/MSVC correcto y CTest **20/20** ejecutados en esta sesión sobre el commit que cierra la conexión en el rechazo 405. No se han verificado Linux/GCC, ThreadSanitizer, cobertura ≥90%, Playwright/pruebas funcionales integradas ni cumplimiento OpenTelemetry. La evidencia no equivale a aceptación completa de V1.
+> **Estado de implementación:** build Windows/MSVC correcto y CTest **26/26** ejecutados en esta sesión, más el benchmark de arranque ejecutado por separado. No se han verificado Linux/GCC, ThreadSanitizer, cobertura ≥90%, Playwright/pruebas funcionales integradas ni cumplimiento OpenTelemetry. La evidencia no equivale a aceptación completa de V1.
 
 ## 1. Requisitos oficiales y alcance
 
@@ -57,6 +57,8 @@ El frame se construye en memoria y se pasa a una sola operación de escritura. E
 - Si append o sync falla, se intenta truncar al último offset confirmado, no se reintenta el sync y el proceso queda degradado: lecturas continúan y escrituras devuelven 503. Si el B-tree falla después del commit del frame, el proceso termina; al reiniciar, el índice se reconstruye desde datos.
 - En **cada inicio** se adquiere el lock de proceso, se valida la cabecera y se recorren secuencias/frames/CRC de `users.dat`; se reconstruye un índice nuevo en `users.idx.tmp`, se valida y se reemplaza atómicamente `users.idx`. No hay WAL separado ni replay de WAL.
 - D13 repara solo una cola final incompleta o con CRC incorrecto exactamente al final, truncándola al último frame válido. CRC/magic inválidos interiores, longitudes mayores a 1024, secuencias no contiguas e incoherencias lógicas impiden arrancar; no hay resincronización.
+
+**Frontera no resuelta por D13:** si el `payload_len` de un frame final se corrompe a un valor mayor que 1024, el caso encaja a la vez en «cola incompleta» (el fin declarado supera el archivo) y en «corrupción interior» (`payload_len` mayor que 1024). La implementación actual falla cerrado y no arranca; no se cambia sin resolución humana.
 - `users.lock` usa `LockFileEx` en Windows o `flock` en Linux. Dentro del proceso, escrituras usan `shared_mutex` exclusivo y consultas compartido.
 - DELETE añade tombstone. En ejecución el B-tree apunta a ese frame y GET devuelve 404; el correo queda libre, el ID no se reutiliza y la reconstrucción no copia IDs eliminados al índice.
 
@@ -107,6 +109,23 @@ D21 define métricas de texto Prometheus en `/metrics` y trazas OTLP HTTP opcion
 
 ### Evidencia y pendientes de validación
 
-En Windows/MSVC, esta sesión compiló el ejecutable y la suite y ejecutó CTest 20/20. La suite incluye la prueba de 100 000 operaciones B-tree, append después de reabrir/recuperar, lectores concurrentes con escrituras, la prueba API de método no permitido y la regresión de conexión keep-alive tras un 405 con cuerpo. No hay evidencia de compilación Linux/GCC, ThreadSanitizer, cobertura ≥90%, trazas/métricas OpenTelemetry recibidas, Playwright/pruebas funcionales integradas ni integración real con Metadata/Streaming.
+En Windows/MSVC, esta sesión compiló el ejecutable y la suite y ejecutó CTest **26/26**, más el benchmark de arranque (omitido por defecto; se activa con `TECFLIX_USERS_BENCH=1`). La suite cubre:
+
+- B-tree: 100 000 operaciones aleatorias (50 000 inserciones y 50 000 reasignaciones) contra `std::map`, validación de orden, mínimos/máximos por nodo y profundidad uniforme, y reapertura del archivo con la misma correspondencia; split en el límite 125/126.
+- Recuperación: truncado del último frame en cada longitud posible; CRC final inválida reparada frente a CRC interior que impide arrancar; hueco de secuencia; incoherencia lógica (clave viva duplicada, correo duplicado, actualización y eliminación de claves inexistentes); reconstrucción doble idéntica; arranque y recuperación con directorio de datos vacío.
+- Fallos inyectados: append, `fsync` sin reintento y escritura de página; degradación con lecturas disponibles y escrituras 503; fallo fatal del índice tras commit reproducido al reiniciar.
+- Concurrencia: 24 registros simultáneos del mismo correo producen un único éxito; lectores concurrentes con escrituras y caché de capacidad 1; segundo proceso rechazado.
+- REST: registro, consultas por ID y correo, actualización idempotente, eliminación, 400/404/409/413/415/503, 405 con cierre de conexión y regresión keep-alive, preflight CORS y `Location`.
+
+Medición de arranque (reconstrucción completa del índice, Windows/MSVC, `users.dat` con solo operaciones de creación):
+
+| Usuarios | Tamaño de `users.dat` | Arranque (Debug) | Arranque (Release) |
+|---:|---:|---:|---:|
+| 10 000 | 1 108 906 B | 1,51 s | 0,55 s |
+| 100 000 | 11 188 906 B | 15,65 s | 4,85 s |
+
+El resultado de 100 000 usuarios (4,85 s en Release) queda holgadamente por debajo del umbral de 30 s que D12 fija para revisar el diseño de reconstrucción. Es una medición de esta máquina, no de CI.
+
+No hay evidencia de compilación Linux/GCC, ThreadSanitizer, cobertura ≥90% (por limitaciones del entorno Windows local sin WSL/GCC/Clang y sin herramientas de cobertura preinstaladas), trazas/métricas OpenTelemetry recibidas, Playwright/pruebas funcionales integradas ni integración real con Metadata/Streaming.
 
 Estos resultados son evidencia del checkpoint, no aprobación integral de V1 ni de los tres documentos de feature.

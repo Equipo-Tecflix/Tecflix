@@ -148,8 +148,6 @@ TEST(BTreeIndexTest, MatchesReferenceAfterOneHundredThousandRandomOperations) {
     NativeFileSystem fileSystem;
     PrometheusMetrics metrics;
     const auto path = directory.path() / "users.idx";
-    PageFile pages(fileSystem, path, true);
-    BTreeIndex tree(pages, metrics, 256, true);
 
     constexpr std::size_t kKeys = 50000;
     std::mt19937_64 random(0x54ecf11u);
@@ -167,19 +165,45 @@ TEST(BTreeIndexTest, MatchesReferenceAfterOneHundredThousandRandomOperations) {
         keys.push_back(key);
     }
     std::shuffle(keys.begin(), keys.end(), random);
-    std::map<UserId, std::uint64_t> reference;
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-        const auto offset = random() & 0x7fffffffffffffffull;
-        reference.emplace(keys[i], offset);
-        tree.insertOrAssign(keys[i], offset);
-    }
-    ASSERT_TRUE(tree.validate());
 
-    std::shuffle(keys.begin(), keys.end(), random);
-    for (const auto& key : keys) {
-        const auto actual = tree.find(key);
-        ASSERT_TRUE(actual.has_value());
-        EXPECT_EQ(*actual, reference.at(key));
+    std::map<UserId, std::uint64_t> reference;
+    {
+        PageFile pages(fileSystem, path, true);
+        BTreeIndex tree(pages, metrics, 256, true);
+
+        // 50 000 insertions.
+        for (const auto& key : keys) {
+            const auto offset = random() & 0x7fffffffffffffffull;
+            reference.emplace(key, offset);
+            tree.insertOrAssign(key, offset);
+        }
+        // 50 000 reassignments, for 100 000 operations in total. validate()
+        // checks key order, per-node minimum/maximum key counts and uniform
+        // leaf depth.
+        for (std::size_t i = 0; i < kKeys; ++i) {
+            const auto& key = keys[random() % kKeys];
+            const auto offset = random() & 0x7fffffffffffffffull;
+            reference[key] = offset;
+            tree.insertOrAssign(key, offset);
+        }
+        ASSERT_TRUE(tree.validate());
+        for (const auto& entry : reference) {
+            const auto actual = tree.find(entry.first);
+            ASSERT_TRUE(actual.has_value());
+            EXPECT_EQ(*actual, entry.second);
+        }
+        pages.sync();
+    }
+    {
+        // Reopening the persisted tree must expose the same mapping.
+        PageFile reopened(fileSystem, path, false);
+        BTreeIndex tree(reopened, metrics, 256);
+        ASSERT_TRUE(tree.validate());
+        for (const auto& entry : reference) {
+            const auto actual = tree.find(entry.first);
+            ASSERT_TRUE(actual.has_value());
+            EXPECT_EQ(*actual, entry.second);
+        }
     }
 }
 

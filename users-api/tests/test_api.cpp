@@ -34,6 +34,10 @@ httplib::Client makeClient(int port) {
     return client;
 }
 
+std::string errorCode(const std::string& body) {
+    return nlohmann::json::parse(body).at("error").at("code").get<std::string>();
+}
+
 }  // namespace
 
 TEST(UsersApiTest, ExercisesRegistrationLookupUpdateDeleteAndErrors) {
@@ -186,6 +190,137 @@ TEST(UsersApiTest, RejectedMethodWithBodyDoesNotDesynchronizeConnection) {
     auto next = client.Get("/health");
     ASSERT_TRUE(next);
     EXPECT_EQ(next->status, 200);
+}
+
+TEST(UsersApiTest, CoversRemainingContractRoutesAndErrorCodes) {
+    test::TempDirectory directory;
+    NativeFileSystem fileSystem;
+    test::FixedClock clock;
+    test::SequenceIdGenerator ids;
+    PrometheusMetrics metrics;
+    auto repository =
+        test::makeRepository(fileSystem, clock, ids, metrics, directory.path());
+    repository->start();
+    NullReplicator replicator;
+    UserService service(*repository, replicator);
+    Config config;
+    config.corsOrigin = "http://localhost:5173";
+    ApiServer server(config, service, *repository, metrics, [] {});
+    const int port = server.bindAnyPort("127.0.0.1");
+    ASSERT_GT(port, 0);
+    ServerThread serving(server);
+    auto client = makeClient(port);
+
+    auto health = client.Get("/health");
+    for (unsigned int attempt = 0; attempt < 50 && !health; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        health = client.Get("/health");
+    }
+    ASSERT_TRUE(health);
+    ASSERT_EQ(health->status, 200);
+
+    auto missingEmail = client.Get("/users");
+    ASSERT_TRUE(missingEmail);
+    EXPECT_EQ(missingEmail->status, 400);
+    EXPECT_EQ(errorCode(missingEmail->body), "invalid_field");
+
+    auto invalidEmail = client.Get("/users?email=not-an-email");
+    ASSERT_TRUE(invalidEmail);
+    EXPECT_EQ(invalidEmail->status, 400);
+    EXPECT_EQ(errorCode(invalidEmail->body), "invalid_field");
+
+    const std::string absentId = "/users/u_00000000000000000000000000000000";
+    auto absentGet = client.Get(absentId);
+    ASSERT_TRUE(absentGet);
+    EXPECT_EQ(absentGet->status, 404);
+    EXPECT_EQ(errorCode(absentGet->body), "not_found");
+
+    auto absentPut =
+        client.Put(absentId, R"({"email":"ghost@example.org","nombre":"Ghost"})",
+                   "application/json");
+    ASSERT_TRUE(absentPut);
+    EXPECT_EQ(absentPut->status, 404);
+    EXPECT_EQ(errorCode(absentPut->body), "not_found");
+
+    auto absentDelete = client.Delete(absentId);
+    ASSERT_TRUE(absentDelete);
+    EXPECT_EQ(absentDelete->status, 404);
+    EXPECT_EQ(errorCode(absentDelete->body), "not_found");
+
+    auto unknownRoute = client.Get("/does-not-exist");
+    ASSERT_TRUE(unknownRoute);
+    EXPECT_EQ(unknownRoute->status, 404);
+    EXPECT_EQ(errorCode(unknownRoute->body), "not_found");
+
+    auto missingField =
+        client.Post("/users", R"({"email":"missing@example.org"})", "application/json");
+    ASSERT_TRUE(missingField);
+    EXPECT_EQ(missingField->status, 400);
+    EXPECT_EQ(errorCode(missingField->body), "invalid_field");
+
+    auto quotaField =
+        client.Post("/users", R"({"email":"quota@example.org","nombre":"Quota","cuota_bytes":1})",
+                    "application/json");
+    ASSERT_TRUE(quotaField);
+    EXPECT_EQ(quotaField->status, 400);
+    EXPECT_EQ(errorCode(quotaField->body), "unknown_field");
+
+    auto preflight = client.Options("/users");
+    ASSERT_TRUE(preflight);
+    EXPECT_EQ(preflight->status, 204);
+    EXPECT_EQ(preflight->get_header_value("Access-Control-Allow-Origin"),
+              "http://localhost:5173");
+    EXPECT_NE(preflight->get_header_value("Access-Control-Allow-Methods").find("POST"),
+              std::string::npos);
+    EXPECT_NE(preflight->get_header_value("Access-Control-Allow-Headers").find("Content-Type"),
+              std::string::npos);
+
+    auto first = client.Post("/users", R"({"email":"one@example.org","nombre":"One"})",
+                             "application/json");
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->status, 201);
+    auto second = client.Post("/users", R"({"email":"two@example.org","nombre":"Two"})",
+                              "application/json");
+    ASSERT_TRUE(second);
+    ASSERT_EQ(second->status, 201);
+    const auto secondId = nlohmann::json::parse(second->body).at("id").get<std::string>();
+
+    auto conflict = client.Put("/users/" + secondId,
+                               R"({"email":"one@example.org","nombre":"Two"})",
+                               "application/json");
+    ASSERT_TRUE(conflict);
+    EXPECT_EQ(conflict->status, 409);
+    EXPECT_EQ(errorCode(conflict->body), "email_taken");
+}
+
+TEST(UsersApiTest, ReportsUnavailableWhileTheRepositoryIsNotReady) {
+    test::TempDirectory directory;
+    NativeFileSystem fileSystem;
+    test::FixedClock clock;
+    test::SequenceIdGenerator ids;
+    PrometheusMetrics metrics;
+    auto repository =
+        test::makeRepository(fileSystem, clock, ids, metrics, directory.path());
+    // The repository is deliberately not started: the listener exists but the
+    // storage is not ready, which is the only observable /health 503 case once
+    // D12 has opened the port.
+    NullReplicator replicator;
+    UserService service(*repository, replicator);
+    Config config;
+    ApiServer server(config, service, *repository, metrics, [] {});
+    const int port = server.bindAnyPort("127.0.0.1");
+    ASSERT_GT(port, 0);
+    ServerThread serving(server);
+    auto client = makeClient(port);
+
+    auto health = client.Get("/health");
+    for (unsigned int attempt = 0; attempt < 50 && !health; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        health = client.Get("/health");
+    }
+    ASSERT_TRUE(health);
+    EXPECT_EQ(health->status, 503);
+    EXPECT_EQ(nlohmann::json::parse(health->body).at("status"), "unavailable");
 }
 
 }  // namespace tecflix::users
