@@ -317,6 +317,65 @@ TEST(UserRepositoryTest, SerializesConcurrentDuplicateRegistration) {
     EXPECT_EQ(duplicates.load(), 23u);
 }
 
+TEST(UserRepositoryTest, SupportsConcurrentReadersAndInterleavedWrites) {
+    test::TempDirectory directory;
+    NativeFileSystem fileSystem;
+    test::FixedClock clock;
+    test::SequenceIdGenerator ids;
+    PrometheusMetrics metrics;
+    auto repository = std::make_unique<UserRepository>(
+        fileSystem, clock, ids, metrics, directory.path(),
+        2ull * 1024ull * 1024ull * 1024ull, true, 1);
+    repository->start();
+
+    std::vector<User> users;
+    for (unsigned int i = 0; i < 24; ++i) {
+        const auto email = "reader" + std::to_string(i) + "@example.org";
+        const auto created = repository->create({email, "Initial"});
+        ASSERT_EQ(created.status, RepositoryStatus::Ok);
+        users.push_back(*created.value);
+    }
+
+    std::atomic<bool> start{false};
+    std::atomic<unsigned int> failures{0};
+    auto waitForStart = [&] {
+        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+    };
+    std::vector<std::thread> readers;
+    for (unsigned int reader = 0; reader < 8; ++reader) {
+        readers.emplace_back([&] {
+            waitForStart();
+            for (unsigned int round = 0; round < 50; ++round) {
+                for (const auto& expected : users) {
+                    const auto byId = repository->findById(expected.id);
+                    const auto byEmail = repository->findByEmail(expected.email);
+                    if (byId.status != RepositoryStatus::Ok || !byId.value ||
+                        byId.value->id != expected.id || byEmail.status != RepositoryStatus::Ok ||
+                        !byEmail.value || byEmail.value->id != expected.id)
+                        ++failures;
+                }
+            }
+        });
+    }
+    std::thread writer([&] {
+        waitForStart();
+        for (unsigned int round = 0; round < 6; ++round) {
+            for (const auto& user : users) {
+                const auto result = repository->update(
+                    user.id, {user.email, "Revision " + std::to_string(round)});
+                if (result.status != RepositoryStatus::Ok) ++failures;
+            }
+        }
+    });
+
+    start.store(true, std::memory_order_release);
+    for (auto& reader : readers) reader.join();
+    writer.join();
+    EXPECT_EQ(failures.load(), 0u);
+    for (const auto& user : users)
+        EXPECT_EQ(repository->findById(user.id).status, RepositoryStatus::Ok);
+}
+
 TEST(UserRepositoryTest, PreventsASecondProcessWriterForTheSameDirectory) {
     test::TempDirectory directory;
     NativeFileSystem fileSystem;

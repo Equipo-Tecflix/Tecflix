@@ -81,6 +81,7 @@ std::optional<std::pair<std::uint64_t, std::size_t>> BTreeIndex::locate(
 }
 
 std::optional<std::uint64_t> BTreeIndex::find(const UserId& key) {
+    std::lock_guard<std::mutex> lock(cacheMutex_);
     const auto location = locate(key);
     if (!location) return std::nullopt;
     const auto node = load(location->first);
@@ -89,6 +90,7 @@ std::optional<std::uint64_t> BTreeIndex::find(const UserId& key) {
 }
 
 void BTreeIndex::insertOrAssign(const UserId& key, std::uint64_t offset) {
+    std::lock_guard<std::mutex> lock(cacheMutex_);
     const auto location = locate(key);
     if (location) {
         auto node = load(location->first);
@@ -169,10 +171,12 @@ void BTreeIndex::insertNonFull(std::uint64_t pageId, const BTreeEntry& entry) {
 }
 
 void BTreeIndex::setLastSequence(std::uint64_t sequence) {
+    std::lock_guard<std::mutex> lock(cacheMutex_);
     pages_.setLastSequence(sequence);
 }
 
 bool BTreeIndex::validate() {
+    std::lock_guard<std::mutex> lock(cacheMutex_);
     visitedPages_.clear();
     std::optional<std::size_t> leafDepth;
     std::size_t visited = 0;

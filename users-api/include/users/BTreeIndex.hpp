@@ -5,6 +5,7 @@
 
 #include <list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -40,6 +41,10 @@ private:
     PageFile& pages_;
     IMetrics& metrics_;
     std::size_t cacheCapacity_;
+    // Lock order is UserRepository::mutex_ -> this mutex -> PageFile/IFileSystem.
+    // BTreeIndex never calls back into UserRepository, so readers may retain the
+    // repository shared lock while this mutex serializes LRU/cache mutations.
+    std::mutex cacheMutex_;
     std::list<std::uint64_t> lru_;
     std::unordered_map<std::uint64_t, CacheEntry> cache_;
     std::unordered_set<std::uint64_t> visitedPages_;
